@@ -35,6 +35,30 @@ const getUTCDate = (dateString: string) => {
     const date = new Date(dateString);
     return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
 };
+const weekdayNames = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+const getWeekdayShort = (dateString: string) => {
+    const [y, m, d] = dateString.split('-').map(Number);
+    if (!y || !m || !d) return '';
+    return weekdayNames[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] || '';
+};
+const parseDateToUTC = (dateString: string): number | null => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString);
+    if (!match) return null;
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const ts = Date.UTC(y, m - 1, d);
+    const check = new Date(ts);
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) return null;
+    return ts;
+};
+const formatUTCDateISO = (utcMs: number): string => {
+    const d = new Date(utcMs);
+    const year = d.getUTCFullYear();
+    const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+};
 
 const InvoiceHistoryModal: React.FC<{
     isOpen: boolean;
@@ -648,6 +672,12 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
 
     const [currentPage, setCurrentPage] = useState(1);
     const itemsPerPage = 10;
+    const dailyItemsPerPage = 15;
+
+    const [historyViewMode, setHistoryViewMode] = useState<'transactions' | 'daily'>('transactions');
+    const [onlyActiveDays, setOnlyActiveDays] = useState(false);
+    const [expandedDates, setExpandedDates] = useState<string[]>([]);
+    const historySectionRef = useRef<HTMLDivElement | null>(null);
     
     const itemInfoMap = useMemo(() => {
         const map = new Map<string, { itemName: string, includeInBalance: boolean }>();
@@ -712,6 +742,7 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
             setSelectedCardId(null);
             setCurrentPage(1);
             setSearchTerm('');
+            setExpandedDates([]);
         }
     }, [selectedAccountId, initialParams]);
 
@@ -778,6 +809,178 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
         return cdbs.some(c => c.linkedAccountId === selectedAccountId && c.isActive);
     }, [cdbs, selectedAccountId]);
 
+    const todayStr = getTodayLocalDate();
+
+    const cashHistoryAnalysis = useMemo(() => {
+        const runningBalanceMap = new Map<string, number>();
+        type DailyTxItem = { tx: Transaction; delta: number; balanceAfter: number };
+        type DailyRow = {
+            date: string;
+            startBalance: number;
+            dayIn: number;
+            dayOut: number;
+            endBalance: number;
+            txs: DailyTxItem[];
+        };
+
+        if (!selectedAccountId || !selectedAccount) {
+            return {
+                runningBalanceMap,
+                dailyRows: [] as DailyRow[],
+                initialBalance: 0,
+                totalIn: 0,
+                totalOut: 0,
+                balanceUntilToday: 0,
+                futureCount: 0,
+            };
+        }
+
+        const initialBalance = Number(selectedAccount.initialBalance) || 0;
+
+        const cashTxs = transactions
+            .filter(t => {
+                if (t.itemId && yieldItemIds.includes(t.itemId)) return false;
+                if (t.cardId && t.type !== TransactionType.TRANSFER) return false;
+                if (t.cardId && t.type === TransactionType.TRANSFER) {
+                    return t.accountId === selectedAccountId && Boolean(t.destinationAccountId);
+                }
+                return t.accountId === selectedAccountId || t.destinationAccountId === selectedAccountId;
+            })
+            .sort((a, b) =>
+                a.date.localeCompare(b.date) ||
+                (a.createdAt || '').localeCompare(b.createdAt || '') ||
+                a.id.localeCompare(b.id)
+            );
+
+        let running = initialBalance;
+        let totalIn = 0;
+        let totalOut = 0;
+        let balanceUntilToday = initialBalance;
+        let futureCount = 0;
+
+        const dayMap = new Map<string, { startBalance: number; dayIn: number; dayOut: number; endBalance: number; txs: DailyTxItem[] }>();
+
+        cashTxs.forEach(t => {
+            let delta = 0;
+            if (t.cardId) {
+                if (t.type === TransactionType.TRANSFER && t.destinationAccountId && t.accountId === selectedAccountId) {
+                    delta = -t.amount;
+                }
+            } else {
+                if (t.type === TransactionType.INCOME && t.accountId === selectedAccountId) {
+                    delta = t.amount;
+                } else if (t.type === TransactionType.EXPENSE && t.accountId === selectedAccountId) {
+                    delta = -t.amount;
+                } else if (t.type === TransactionType.TRANSFER) {
+                    if (t.accountId === selectedAccountId && t.destinationAccountId === selectedAccountId) {
+                        delta = 0;
+                    } else if (t.accountId === selectedAccountId) {
+                        delta = -t.amount;
+                    } else if (t.destinationAccountId === selectedAccountId) {
+                        delta = t.amount;
+                    }
+                }
+            }
+
+            if (delta > 0) totalIn += delta;
+            else if (delta < 0) totalOut += Math.abs(delta);
+
+            const prevRunning = running;
+            running = Math.round((running + delta) * 100) / 100;
+            runningBalanceMap.set(t.id, running);
+
+            if (t.date <= todayStr) {
+                balanceUntilToday = Math.round((balanceUntilToday + delta) * 100) / 100;
+            } else {
+                futureCount += 1;
+            }
+
+            const existing = dayMap.get(t.date);
+            if (!existing) {
+                dayMap.set(t.date, {
+                    startBalance: prevRunning,
+                    dayIn: delta > 0 ? delta : 0,
+                    dayOut: delta < 0 ? Math.abs(delta) : 0,
+                    endBalance: running,
+                    txs: [{ tx: t, delta, balanceAfter: running }],
+                });
+            } else {
+                if (delta > 0) existing.dayIn += delta;
+                else if (delta < 0) existing.dayOut += Math.abs(delta);
+                existing.endBalance = running;
+                existing.txs.push({ tx: t, delta, balanceAfter: running });
+            }
+        });
+
+        const dailyRows: DailyRow[] = [];
+        const todayUtc = parseDateToUTC(todayStr) ?? Date.now();
+        const validUtcDates = cashTxs.map(t => parseDateToUTC(t.date)).filter((v): v is number => v !== null);
+        const minUtc = validUtcDates.length > 0 ? Math.min(validUtcDates[0], todayUtc) : todayUtc;
+        const maxUtc = validUtcDates.length > 0 ? Math.max(validUtcDates[validUtcDates.length - 1], todayUtc) : todayUtc;
+        const DAY_MS = 86400000;
+        const MAX_DAYS = 3650;
+        const clampedMinUtc = Math.max(minUtc, maxUtc - MAX_DAYS * DAY_MS);
+        const clampedStartStr = formatUTCDateISO(clampedMinUtc);
+
+        let calRunning = initialBalance;
+        if (clampedMinUtc > minUtc) {
+            cashTxs.forEach(t => {
+                if (t.date < clampedStartStr) {
+                    const rb = runningBalanceMap.get(t.id);
+                    if (rb !== undefined) calRunning = rb;
+                }
+            });
+        }
+
+        for (let utc = clampedMinUtc; utc <= maxUtc; utc += DAY_MS) {
+            const dStr = formatUTCDateISO(utc);
+            const entry = dayMap.get(dStr);
+            const startBalance = entry ? entry.startBalance : calRunning;
+            const endBalance = entry ? entry.endBalance : calRunning;
+            calRunning = endBalance;
+            dailyRows.push({
+                date: dStr,
+                startBalance,
+                dayIn: entry ? entry.dayIn : 0,
+                dayOut: entry ? entry.dayOut : 0,
+                endBalance,
+                txs: entry ? entry.txs : [],
+            });
+        }
+
+        dailyRows.reverse();
+
+        return {
+            runningBalanceMap,
+            dailyRows,
+            initialBalance,
+            totalIn,
+            totalOut,
+            balanceUntilToday,
+            futureCount,
+        };
+    }, [transactions, selectedAccountId, selectedAccount, yieldItemIds, todayStr]);
+
+    const filteredDailyRows = useMemo(() => {
+        let rows = cashHistoryAnalysis.dailyRows;
+        if (onlyActiveDays) {
+            rows = rows.filter(d => d.txs.length > 0);
+        }
+        const q = searchTerm.trim().toLowerCase();
+        if (q) {
+            rows = rows.filter(d => {
+                if (formatDate(d.date).toLowerCase().includes(q)) return true;
+                if (d.date.includes(q)) return true;
+                if (getWeekdayShort(d.date).toLowerCase().includes(q)) return true;
+                return d.txs.some(({ tx }) => {
+                    const catName = tx.itemId ? (categoryMap.get(tx.itemId) || '').toLowerCase() : '';
+                    return tx.description.toLowerCase().includes(q) || catName.includes(q);
+                });
+            });
+        }
+        return rows;
+    }, [cashHistoryAnalysis.dailyRows, onlyActiveDays, searchTerm, categoryMap]);
+
     const filteredTransactions = useMemo(() => {
         if (!selectedAccountId) return [];
         
@@ -808,11 +1011,25 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
             });
         }
             
-        return accountTransactions.sort((a,b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    }, [transactions, selectedAccountId, filterType, selectedCardId, searchTerm, accounts, yieldItemIds]);
+        return accountTransactions.sort((a, b) =>
+            b.date.localeCompare(a.date) ||
+            (b.createdAt || '').localeCompare(a.createdAt || '') ||
+            b.id.localeCompare(a.id)
+        );
+    }, [transactions, selectedAccountId, filterType, selectedCardId, searchTerm, yieldItemIds]);
     
-    const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage);
+    const isDailyMode = filterType === 'overview' && historyViewMode === 'daily';
+    const totalPages = isDailyMode
+        ? Math.ceil(filteredDailyRows.length / dailyItemsPerPage)
+        : Math.ceil(filteredTransactions.length / itemsPerPage);
     const paginatedTransactions = filteredTransactions.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    const paginatedDailyRows = filteredDailyRows.slice((currentPage - 1) * dailyItemsPerPage, currentPage * dailyItemsPerPage);
+
+    const toggleExpandedDate = (dateStr: string) => {
+        setExpandedDates(prev =>
+            prev.includes(dateStr) ? prev.filter(d => d !== dateStr) : [...prev, dateStr]
+        );
+    };
 
     const handleOpenModal = (account: Account | null = null) => {
         setEditingAccount(account);
@@ -968,7 +1185,20 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
                                 </div>
                             </div>
                             
-                            <div className="flex items-center gap-3">
+                            <div className="flex flex-wrap items-center gap-3">
+                                {filterType === 'overview' && (
+                                    <button
+                                        onClick={() => {
+                                            setHistoryViewMode('daily');
+                                            setCurrentPage(1);
+                                            historySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                        }}
+                                        className={`btn-secondary flex items-center gap-2 text-sm ${historyViewMode === 'daily' ? 'border-blue-500 text-blue-700 bg-blue-50' : ''}`}
+                                        title="Ver qual era o saldo ao final de cada dia"
+                                    >
+                                        <MoneyIcon className="w-4 h-4"/> Saldo Diário
+                                    </button>
+                                )}
                                 {filterType === 'card' && (
                                     <button onClick={() => setIsInvoiceHistoryOpen(true)} className="btn-secondary flex items-center gap-2 text-sm">
                                         <TicketIcon className="w-4 h-4 text-slate-500"/> Histórico
@@ -983,14 +1213,33 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
                         </div>
                     </div>
                 )}
-                <div className="bg-white rounded-xl border border-slate-200 shadow-sm">
-                    <div className="p-6 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-center gap-4">
-                      <div className='flex-grow'>
-                        <h3 className="text-lg font-bold text-slate-800">
-                            {filterType === 'card' ? 'Transações do Cartão' : filterType === 'investments' ? 'Aportes e Resgates' : 'Histórico de Caixa'}
-                        </h3>
-                      </div>
-                       {totalPages > 1 && (
+                <div ref={historySectionRef} className="bg-white rounded-xl border border-slate-200 shadow-sm">
+                    <div className="p-6 border-b border-slate-200 flex flex-col gap-4">
+                      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                        <div className='flex flex-wrap items-center gap-3 flex-grow'>
+                          <h3 className="text-lg font-bold text-slate-800">
+                              {filterType === 'card' ? 'Transações do Cartão' : filterType === 'investments' ? 'Aportes e Resgates' : 'Histórico de Caixa'}
+                          </h3>
+                          {filterType === 'overview' && (
+                              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200">
+                                  <button
+                                      type="button"
+                                      onClick={() => { setHistoryViewMode('transactions'); setCurrentPage(1); }}
+                                      className={`px-3 py-1 text-xs font-semibold rounded-md transition-all ${historyViewMode === 'transactions' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                                  >
+                                      Por Lançamento
+                                  </button>
+                                  <button
+                                      type="button"
+                                      onClick={() => { setHistoryViewMode('daily'); setCurrentPage(1); }}
+                                      className={`px-3 py-1 text-xs font-semibold rounded-md transition-all ${historyViewMode === 'daily' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+                                  >
+                                      Saldo Diário
+                                  </button>
+                              </div>
+                          )}
+                        </div>
+                        {totalPages > 1 && (
                             <div className="flex justify-center items-center gap-2">
                                 <button onClick={() => setCurrentPage(p => Math.max(1, p - 1))} disabled={currentPage === 1} className="btn-secondary disabled:opacity-50 disabled:cursor-not-allowed flex items-center p-2"><ChevronLeftIcon className="w-4 h-4"/></button>
                                 <span className="text-sm font-medium text-slate-600 whitespace-nowrap">Página {currentPage} de {totalPages}</span>
@@ -1000,11 +1249,230 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
                         <div className="flex items-center gap-4 w-full sm:w-auto">
                             <div className="flex-grow sm:flex-grow-0 relative w-full max-w-xs">
                                 {!isSearchFocused && !searchTerm && <SearchIcon className="w-5 h-5 text-slate-400 absolute top-1/2 left-3 -translate-y-1/2 pointer-events-none"/>}
-                                <input type="text" value={searchTerm} onChange={e => setSearchTerm(e.target.value)} onFocus={() => setIsSearchFocused(true)} onBlur={() => setIsSearchFocused(false)} className="input-style pl-10 h-10 w-full" placeholder=""/>
+                                <input
+                                    type="text"
+                                    value={searchTerm}
+                                    onChange={e => { setSearchTerm(e.target.value); setCurrentPage(1); }}
+                                    onFocus={() => setIsSearchFocused(true)}
+                                    onBlur={() => setIsSearchFocused(false)}
+                                    className="input-style pl-10 h-10 w-full"
+                                    placeholder={isDailyMode ? 'Filtrar data ou descrição...' : ''}
+                                />
                             </div>
                         </div>
+                      </div>
+                      {isDailyMode && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-1">
+                              <span>
+                                  Acompanhe o saldo ao final de cada dia. Clique em um dia com movimentação para ver os lançamentos daquele dia.
+                              </span>
+                              <label className="inline-flex items-center gap-2 cursor-pointer select-none font-medium text-slate-700">
+                                  <input
+                                      type="checkbox"
+                                      checked={onlyActiveDays}
+                                      onChange={e => { setOnlyActiveDays(e.target.checked); setCurrentPage(1); }}
+                                      className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                      style={{ accentColor: '#2563eb' }}
+                                  />
+                                  Mostrar apenas dias com movimentação
+                              </label>
+                          </div>
+                      )}
                     </div>
                     
+                    {isDailyMode ? (
+                        <>
+                            <div className="hidden md:block overflow-x-auto">
+                                <table className="w-full text-sm">
+                                    <thead className="bg-gray-50 text-slate-500 uppercase text-xs">
+                                        <tr>
+                                            <th className="px-4 py-3 font-semibold text-left">Dia</th>
+                                            <th className="px-4 py-3 font-semibold text-left">Movimentações</th>
+                                            <th className="px-4 py-3 font-semibold text-right">Entradas</th>
+                                            <th className="px-4 py-3 font-semibold text-right">Saídas</th>
+                                            <th className="px-4 py-3 font-semibold text-right">Saldo no Fim do Dia</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-200">
+                                        {paginatedDailyRows.length === 0 ? (
+                                            <tr><td colSpan={5} className="text-center p-8 text-slate-500">Nenhum dia encontrado para os filtros atuais.</td></tr>
+                                        ) : (
+                                            paginatedDailyRows.map(day => {
+                                                const hasTxs = day.txs.length > 0;
+                                                const isExpanded = expandedDates.includes(day.date);
+                                                const isToday = day.date === todayStr;
+                                                const isFuture = day.date > todayStr;
+                                                const weekday = getWeekdayShort(day.date);
+                                                return (
+                                                    <React.Fragment key={day.date}>
+                                                        <tr
+                                                            onClick={() => hasTxs && toggleExpandedDate(day.date)}
+                                                            className={`${hasTxs ? 'cursor-pointer hover:bg-blue-50/40' : 'bg-slate-50/40'} ${isExpanded ? 'bg-blue-50/50' : ''}`}
+                                                        >
+                                                            <td className="px-4 py-3.5 text-slate-700 whitespace-nowrap font-medium">
+                                                                <span>{formatDate(day.date)}</span>
+                                                                {weekday && <span className="ml-1.5 text-xs text-slate-400 font-normal">({weekday})</span>}
+                                                                {isToday && (
+                                                                    <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold rounded bg-blue-100 text-blue-700">
+                                                                        Hoje
+                                                                    </span>
+                                                                )}
+                                                                {isFuture && (
+                                                                    <span className="ml-2 px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-100 text-amber-800">
+                                                                        Futuro
+                                                                    </span>
+                                                                )}
+                                                            </td>
+                                                            <td className="px-4 py-3.5">
+                                                                {hasTxs ? (
+                                                                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700">
+                                                                        <ChevronDownIcon className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+                                                                        {day.txs.length} lançamento{day.txs.length > 1 ? 's' : ''}
+                                                                    </span>
+                                                                ) : (
+                                                                    <span className="text-xs text-slate-400 italic">Sem movimentação</span>
+                                                                )}
+                                                            </td>
+                                                            <td className="px-4 py-3.5 text-right font-semibold whitespace-nowrap text-green-600">
+                                                                {day.dayIn > 0 ? <PrivateValue>+ {formatCurrency(day.dayIn)}</PrivateValue> : <span className="text-slate-300 font-normal">—</span>}
+                                                            </td>
+                                                            <td className="px-4 py-3.5 text-right font-semibold whitespace-nowrap text-red-500">
+                                                                {day.dayOut > 0 ? <PrivateValue>- {formatCurrency(day.dayOut)}</PrivateValue> : <span className="text-slate-300 font-normal">—</span>}
+                                                            </td>
+                                                            <td className={`px-4 py-3.5 text-right font-bold whitespace-nowrap ${day.endBalance < 0 ? 'text-red-500' : 'text-slate-900'}`}>
+                                                                <PrivateValue>{formatCurrency(day.endBalance)}</PrivateValue>
+                                                            </td>
+                                                        </tr>
+                                                        {isExpanded && hasTxs && (
+                                                            <tr className="bg-slate-50">
+                                                                <td colSpan={5} className="px-6 py-3">
+                                                                    <div className="space-y-2">
+                                                                        <div className="flex items-center justify-between text-xs text-slate-500 border-b border-slate-200 pb-1.5">
+                                                                            <span>Saldo inicial neste dia:</span>
+                                                                            <strong className={day.startBalance < 0 ? 'text-red-500' : 'text-slate-700'}>
+                                                                                <PrivateValue>{formatCurrency(day.startBalance)}</PrivateValue>
+                                                                            </strong>
+                                                                        </div>
+                                                                        <div className="divide-y divide-slate-200/70">
+                                                                            {day.txs.map(({ tx, delta, balanceAfter }) => {
+                                                                                const categoryName = tx.itemId ? categoryMap.get(tx.itemId) : 'N/A';
+                                                                                return (
+                                                                                    <div key={tx.id} className="py-1.5 flex items-center justify-between gap-4 text-xs">
+                                                                                        <div className="flex items-center gap-2 min-w-0">
+                                                                                            <span className="font-medium text-slate-800 truncate">{tx.description}</span>
+                                                                                            <span className={`px-2 py-0.5 text-[10px] font-semibold rounded ${categoryColors[categoryName || ''] || defaultCategoryColor}`}>
+                                                                                                {categoryName}
+                                                                                            </span>
+                                                                                        </div>
+                                                                                        <div className="flex items-center gap-4 whitespace-nowrap">
+                                                                                            <span className={`font-bold ${delta >= 0 ? 'text-green-600' : 'text-red-500'}`}>
+                                                                                                <PrivateValue>{delta >= 0 ? `+ ${formatCurrency(delta)}` : `- ${formatCurrency(Math.abs(delta))}`}</PrivateValue>
+                                                                                            </span>
+                                                                                            <span className={`w-24 text-right font-semibold ${balanceAfter < 0 ? 'text-red-500' : 'text-slate-600'}`}>
+                                                                                                <PrivateValue>{formatCurrency(balanceAfter)}</PrivateValue>
+                                                                                            </span>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                );
+                                                                            })}
+                                                                        </div>
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        )}
+                                                    </React.Fragment>
+                                                );
+                                            })
+                                        )}
+                                    </tbody>
+                                </table>
+                            </div>
+
+                            <div className="md:hidden divide-y divide-slate-100">
+                                {paginatedDailyRows.length === 0 ? (
+                                    <div className="text-center p-8 text-slate-500">Nenhum dia encontrado para os filtros atuais.</div>
+                                ) : (
+                                    paginatedDailyRows.map(day => {
+                                        const hasTxs = day.txs.length > 0;
+                                        const isExpanded = expandedDates.includes(day.date);
+                                        const isToday = day.date === todayStr;
+                                        const isFuture = day.date > todayStr;
+                                        const weekday = getWeekdayShort(day.date);
+                                        return (
+                                            <div key={day.date} className={`p-4 ${hasTxs ? '' : 'bg-slate-50/40'}`}>
+                                                <div
+                                                    onClick={() => hasTxs && toggleExpandedDate(day.date)}
+                                                    className={`flex justify-between items-start gap-2 ${hasTxs ? 'cursor-pointer' : ''}`}
+                                                >
+                                                    <div>
+                                                        <p className="text-sm font-bold text-slate-800">
+                                                            {formatDate(day.date)}
+                                                            {weekday && <span className="ml-1 text-xs font-normal text-slate-400">({weekday})</span>}
+                                                            {isToday && (
+                                                                <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-bold rounded bg-blue-100 text-blue-700">
+                                                                    Hoje
+                                                                </span>
+                                                            )}
+                                                            {isFuture && (
+                                                                <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-100 text-amber-800">
+                                                                    Futuro
+                                                                </span>
+                                                            )}
+                                                        </p>
+                                                        <p className="text-xs mt-0.5">
+                                                            {hasTxs ? (
+                                                                <span className="text-blue-700 font-semibold inline-flex items-center gap-1">
+                                                                    <ChevronDownIcon className={`w-3 h-3 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
+                                                                    {day.txs.length} lançamento{day.txs.length > 1 ? 's' : ''}
+                                                                </span>
+                                                            ) : (
+                                                                <span className="text-slate-400 italic">Sem movimentação</span>
+                                                            )}
+                                                        </p>
+                                                    </div>
+                                                    <div className="text-right">
+                                                        <p className={`text-sm font-bold whitespace-nowrap ${day.endBalance < 0 ? 'text-red-500' : 'text-slate-900'}`}>
+                                                            <PrivateValue>{formatCurrency(day.endBalance)}</PrivateValue>
+                                                        </p>
+                                                        {(day.dayIn > 0 || day.dayOut > 0) && (
+                                                            <p className="text-[11px] text-slate-500 whitespace-nowrap">
+                                                                {day.dayIn > 0 && <span className="text-green-600 font-semibold mr-2">+{formatCurrency(day.dayIn)}</span>}
+                                                                {day.dayOut > 0 && <span className="text-red-500 font-semibold">-{formatCurrency(day.dayOut)}</span>}
+                                                            </p>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                {isExpanded && hasTxs && (
+                                                    <div className="mt-3 pt-2 border-t border-slate-200 space-y-1.5 bg-slate-50 p-2.5 rounded-lg">
+                                                        <div className="flex justify-between text-[11px] text-slate-500 pb-1 border-b border-slate-200">
+                                                            <span>Saldo inicial do dia:</span>
+                                                            <strong className={day.startBalance < 0 ? 'text-red-500' : 'text-slate-700'}>
+                                                                <PrivateValue>{formatCurrency(day.startBalance)}</PrivateValue>
+                                                            </strong>
+                                                        </div>
+                                                        {day.txs.map(({ tx, delta, balanceAfter }) => (
+                                                            <div key={tx.id} className="flex justify-between items-center text-xs gap-2">
+                                                                <span className="text-slate-800 truncate">{tx.description}</span>
+                                                                <div className="text-right whitespace-nowrap">
+                                                                    <span className={`font-bold mr-2 ${delta >= 0 ? 'text-green-600' : 'text-red-500'}`}>
+                                                                        <PrivateValue>{delta >= 0 ? `+${formatCurrency(delta)}` : `-${formatCurrency(Math.abs(delta))}`}</PrivateValue>
+                                                                    </span>
+                                                                    <span className={`text-[11px] ${balanceAfter < 0 ? 'text-red-500' : 'text-slate-500'}`}>
+                                                                        (<PrivateValue>{formatCurrency(balanceAfter)}</PrivateValue>)
+                                                                    </span>
+                                                                </div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        );
+                                    })
+                                )}
+                            </div>
+                        </>
+                    ) : (
+                        <>
                     <div className="hidden md:block overflow-x-auto">
                          <table className="w-full text-sm">
                             <thead className="bg-gray-50 text-slate-500 uppercase text-xs">
@@ -1031,7 +1499,7 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
                                                         {categoryName}
                                                     </span>
                                                 </td>
-                                                <td className={`px-4 py-4 text-right font-bold ${displayProps.color}`}>
+                                                <td className={`px-4 py-4 text-right font-bold whitespace-nowrap ${displayProps.color}`}>
                                                     <PrivateValue>{displayProps.sign}{formatCurrency(t.amount)}</PrivateValue>
                                                 </td>
                                             </tr>
@@ -1070,6 +1538,8 @@ const AccountsPage: React.FC<AccountsPageProps> = ({ addAccountTrigger, initialP
                             })
                         )}
                     </div>
+                        </>
+                    )}
                 </div>
                     </>
                 )}

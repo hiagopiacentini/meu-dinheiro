@@ -10,6 +10,7 @@ import UpArrowIcon from '../components/icons/UpArrowIcon';
 import SearchIcon from '../components/icons/SearchIcon';
 import CheckIcon from '../components/icons/CheckIcon';
 import XIcon from '../components/icons/XIcon';
+import DownloadIcon from '../components/icons/DownloadIcon';
 import PrivateValue from '../components/PrivateValue';
 import DateRangePickerModal from '../components/DateRangePickerModal';
 
@@ -18,6 +19,25 @@ const formatDate = (dateString?: string) => {
     if (!dateString) return '-';
     const date = new Date(dateString);
     return date.toLocaleDateString('pt-BR', { timeZone: 'UTC' });
+};
+
+const downloadCSV = (filename: string, headers: string[], rows: (string | number)[][]) => {
+    const escapeCell = (cell: string | number) => `"${String(cell).replace(/"/g, '""')}"`;
+    const csvContent = [
+        headers.map(escapeCell).join(';'),
+        ...rows.map(row => row.map(escapeCell).join(';'))
+    ].join('\n');
+
+    const blob = new Blob(["\ufeff" + csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', filename);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
 };
 
 const getNowGmtMinus4 = () => {
@@ -258,9 +278,10 @@ const YieldHistoryModal: React.FC<{
     isOpen: boolean;
     onClose: () => void;
     cdb: CDBContract;
+    accountName?: string;
     onDeleteEntry: (entry: YieldEntry) => Promise<void>;
     onEditEntry: (entry: YieldEntry, newAmount: number, newDate: string) => Promise<void>;
-}> = ({ isOpen, onClose, cdb, onDeleteEntry, onEditEntry }) => {
+}> = ({ isOpen, onClose, cdb, accountName, onDeleteEntry, onEditEntry }) => {
     const [editingId, setEditingId] = useState<string | null>(null);
     const [editAmount, setEditAmount] = useState('');
     const [editDate, setEditDate] = useState('');
@@ -291,15 +312,47 @@ const YieldHistoryModal: React.FC<{
         cancelEditing();
     };
 
+    const handleExportSingleCDB = () => {
+        if (history.length === 0) return;
+        let accumulated = 0;
+        const headers = ['Data', 'CDB', 'Banco', 'Conta', 'Rendimento (R$)', 'Rendimento Acumulado (R$)'];
+        const rows = history.map(entry => {
+            accumulated += entry.amount;
+            return [
+                formatDate(entry.date),
+                cdb.name,
+                cdb.bank,
+                accountName || 'Não vinculada',
+                entry.amount.toFixed(2).replace('.', ','),
+                accumulated.toFixed(2).replace('.', ',')
+            ];
+        });
+        const safeName = cdb.name.toLowerCase().replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g, '') || 'cdb';
+        const todayStr = new Date().toISOString().split('T')[0];
+        downloadCSV(`rendimentos_${safeName}_${todayStr}.csv`, headers, rows);
+    };
+
     return (
         <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center" onClick={onClose}>
             <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-lg m-4 flex flex-col max-h-[90vh]" onClick={e => e.stopPropagation()}>
-                <div className="flex justify-between items-center mb-4">
-                    <div>
+                <div className="flex justify-between items-center gap-3 mb-4">
+                    <div className="min-w-0">
                         <h2 className="text-xl font-bold text-slate-800 tracking-normal">Histórico de rendimentos</h2>
-                        <p className="text-sm text-slate-500 font-normal tracking-normal">{cdb.name}</p>
+                        <p className="text-sm text-slate-500 font-normal tracking-normal truncate">{cdb.name}</p>
                     </div>
-                    <button onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-100"><XIcon className="w-5 h-5 text-slate-500"/></button>
+                    <div className="flex items-center gap-2 flex-shrink-0">
+                        {history.length > 0 && (
+                            <button
+                                onClick={handleExportSingleCDB}
+                                className="btn-secondary flex items-center gap-1.5 text-xs px-3 py-1.5"
+                                title="Exportar histórico deste CDB para CSV (Excel)"
+                            >
+                                <DownloadIcon className="w-4 h-4 text-emerald-600" />
+                                <span className="font-bold text-emerald-600">Exportar CSV</span>
+                            </button>
+                        )}
+                        <button onClick={onClose} className="p-1.5 rounded-full hover:bg-gray-100"><XIcon className="w-5 h-5 text-slate-500"/></button>
+                    </div>
                 </div>
 
                 <div className="overflow-y-auto flex-1 pr-2">
@@ -422,6 +475,10 @@ const InvestmentsPage: React.FC<{ onNavigateToAccount?: (accId: string, filter: 
             case 'Este ano':
                 startUTC = new Date(Date.UTC(now.getFullYear(), 0, 1));
                 break;
+            case 'Tudo':
+                startUTC = new Date(0);
+                endUTC = new Date(Date.UTC(9999, 11, 31, 23, 59, 59, 999));
+                break;
             default:
                 return;
         }
@@ -503,6 +560,66 @@ const InvestmentsPage: React.FC<{ onNavigateToAccount?: (accId: string, filter: 
 
     const totalEquity = useMemo(() => cdbs.reduce((acc, cdb) => acc + cdb.currentGrossBalance, 0), [cdbs]);
     const totalInvested = useMemo(() => cdbs.reduce((acc, cdb) => acc + cdb.principalAmount, 0), [cdbs]);
+
+    const filteredYieldHistoryRows = useMemo(() => {
+        const start = dateRange.start ? dateRange.start.getTime() : 0;
+        const end = dateRange.end ? dateRange.end.getTime() : Infinity;
+
+        const entries: {
+            date: string;
+            cdbName: string;
+            bank: string;
+            rateDescription: string;
+            accountName: string;
+            status: string;
+            amount: number;
+        }[] = [];
+
+        cdbs.forEach(cdb => {
+            const history = Array.isArray(cdb.yieldHistory) ? cdb.yieldHistory : [];
+            const linkedAccName = accountMap.get(cdb.linkedAccountId) || 'Não vinculada';
+            const statusLabel = cdb.isActive ? 'Ativo' : 'Resgatado';
+
+            history.forEach(entry => {
+                const hTime = new Date(entry.date).getTime();
+                if (hTime >= start && hTime <= end) {
+                    entries.push({
+                        date: entry.date,
+                        cdbName: cdb.name,
+                        bank: cdb.bank,
+                        rateDescription: cdb.rateDescription || '-',
+                        accountName: linkedAccName,
+                        status: statusLabel,
+                        amount: entry.amount
+                    });
+                }
+            });
+        });
+
+        return entries.sort((a, b) => {
+            const dateCompare = a.date.localeCompare(b.date);
+            if (dateCompare !== 0) return dateCompare;
+            return a.cdbName.localeCompare(b.cdbName);
+        });
+    }, [cdbs, dateRange, accountMap]);
+
+    const handleExportYieldHistoryCSV = () => {
+        if (filteredYieldHistoryRows.length === 0) return;
+
+        const headers = ['Data', 'CDB', 'Banco', 'Taxa', 'Conta Vinculada', 'Status', 'Rendimento (R$)'];
+        const rows = filteredYieldHistoryRows.map(item => [
+            formatDate(item.date),
+            item.cdbName,
+            item.bank,
+            item.rateDescription,
+            item.accountName,
+            item.status,
+            item.amount.toFixed(2).replace('.', ',')
+        ]);
+
+        const todayStr = new Date().toISOString().split('T')[0];
+        downloadCSV(`historico_rendimentos_${todayStr}.csv`, headers, rows);
+    };
 
     const handleOpenCreate = () => {
         setEditingCdbId(null);
@@ -829,7 +946,7 @@ const InvestmentsPage: React.FC<{ onNavigateToAccount?: (accId: string, filter: 
     return (
         <div className="space-y-6">
             <div className="flex flex-wrap gap-2">
-                {['Mês atual', 'Mês passado', 'Últimos 3 meses', 'Últimos 6 meses', 'Este ano', 'Personalizado'].map(f => (
+                {['Mês atual', 'Mês passado', 'Últimos 3 meses', 'Últimos 6 meses', 'Este ano', 'Tudo', 'Personalizado'].map(f => (
                     <button 
                         key={f} 
                         onClick={() => handleFilterClick(f)} 
@@ -846,11 +963,22 @@ const InvestmentsPage: React.FC<{ onNavigateToAccount?: (accId: string, filter: 
                 <KpiCardInvest title="Lucro no período" value={filteredTotalProfit} colorClass={filteredTotalProfit >= 0 ? 'text-green-600' : 'text-red-600'} />
             </div>
 
-            <div className="flex justify-between items-center pt-4">
+            <div className="flex flex-wrap justify-between items-center gap-3 pt-4">
                 <h2 className="text-xl font-bold text-slate-800 tracking-normal">Meus CDBs</h2>
-                <button onClick={handleOpenCreate} className="btn-primary flex items-center gap-2">
-                    <PlusIcon className="w-5 h-5" /> Novo aporte
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                    <button
+                        onClick={handleExportYieldHistoryCSV}
+                        disabled={filteredYieldHistoryRows.length === 0}
+                        className="btn-secondary flex items-center gap-2 whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed"
+                        title={filteredYieldHistoryRows.length === 0 ? 'Nenhum rendimento registrado no período selecionado' : 'Exportar histórico de rendimentos do período para CSV (Excel)'}
+                    >
+                        <DownloadIcon className="w-4 h-4 text-emerald-600" />
+                        <span className="font-bold text-emerald-600">Exportar Rendimentos</span>
+                    </button>
+                    <button onClick={handleOpenCreate} className="btn-primary flex items-center gap-2">
+                        <PlusIcon className="w-5 h-5" /> Novo aporte
+                    </button>
+                </div>
             </div>
 
             {/* Desktop Table View */}
@@ -969,7 +1097,16 @@ const InvestmentsPage: React.FC<{ onNavigateToAccount?: (accId: string, filter: 
 
             {redemptionCdb && <RedemptionModal isOpen={!!redemptionCdb} onClose={() => setRedemptionCdb(null)} cdb={redemptionCdb} onRedeem={handleRedeem} />}
             {updateBalanceCdb && <UpdateBalanceModal isOpen={!!updateBalanceCdb} onClose={() => setUpdateBalanceCdb(null)} cdb={updateBalanceCdb} onUpdate={handleUpdateBalance} />}
-            {historyCdb && <YieldHistoryModal isOpen={!!historyCdb} onClose={() => setHistoryCdb(null)} cdb={historyCdb} onDeleteEntry={handleDeleteHistoryEntry} onEditEntry={processEditHistoryEntry} />}
+            {historyCdb && (
+                <YieldHistoryModal 
+                    isOpen={!!historyCdb} 
+                    onClose={() => setHistoryCdb(null)} 
+                    cdb={historyCdb} 
+                    accountName={accountMap.get(historyCdb.linkedAccountId)}
+                    onDeleteEntry={handleDeleteHistoryEntry} 
+                    onEditEntry={processEditHistoryEntry} 
+                />
+            )}
         </div>
     );
 };
